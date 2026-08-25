@@ -12,19 +12,21 @@ Workflow:
 
 Optimised for MDB-scale (~1 M km², 25 valley sub-catchments).
 """
-
 import logging
 import tempfile
 from functools import partial
 from multiprocessing import Pool, cpu_count
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import rasterio
+from rasterio.features import shapes
 from shapely import get_coordinates, get_num_coordinates, get_point, union_all, voronoi_polygons
 from shapely import make_valid as make_valid_vectorized
-from shapely.geometry import MultiPoint, MultiPolygon, Polygon, box
+from shapely.geometry import MultiPoint, MultiPolygon, Polygon, box, shape
 from shapely.validation import make_valid as make_valid_geom
 from tqdm import tqdm
 
@@ -35,11 +37,73 @@ logger = logging.getLogger(__name__)
 
 _VALLEY_COL = "ValleyName"
 _MAX_WORKERS = max(1, cpu_count() - 1)  # Leave one core free for system responsiveness
+# CEW inundation value classification
+CEW_VALS = {2, 3, 4, 6}
 
 
 # ---------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------
+
+
+def extract_cew(
+    inundation_raster: Path,
+    water_year: str | None = None,
+) -> gpd.GeoDataFrame:
+    """
+    Extract CEW, WOFS and Other inundation layers from the annual inundation raster.
+
+    The complete first raster band is loaded into memory. The input filename
+    stem must end with the four-character water-year identifier used in output
+    names, such as ``2425``.
+
+    Args:
+        inundation_raster: Path to the classified annual inundation raster.
+
+    Returns:
+        ``None`` or gdf dataframe of annual Cew inundation polygons.
+    """
+    if not inundation_raster.absolute().exists():
+        logging.error("Inundation raster not found: %s", inundation_raster)
+        return None
+
+    if water_year is None:
+        water_year = inundation_raster.stem[-4:]
+
+    if 1415 <= int(water_year) > 5050:
+        logging.error(
+            "Water year %s inferred from filename %s is outside the expected range",
+            water_year,
+            inundation_raster.name,
+        )
+        return None
+
+    # Rasterio loads the complete first band into memory for classification.
+    with rasterio.open(inundation_raster) as src:
+        data = src.read(1)
+        transform = src.transform
+        crs = src.crs
+
+    # Reclassify: 1 where pixel is in CEW_VALS, 0 for remainder
+    # Using uint8 to save memory
+    cew_mask = np.isin(data, list(CEW_VALS))
+    binary_data = np.where(cew_mask, np.uint8(1), np.uint8(0))
+
+    # Convert in-memory array directly to polygons (ignoring background 0s)
+    # warning can be ignored WARNING - CPLE_AppDefined in DeprecationWarning: 'Memory' driver is deprecated since GDAL 3.11. Use 'MEM' onwards.
+    geoms = [
+        {"geometry": shape(geom), "value": val}
+        for geom, val in shapes(binary_data, mask=(binary_data == 1), transform=transform)
+    ]
+    if not geoms:
+        logging.warning(
+            "No valid pixels found in raster %s. Output will be empty.", inundation_raster
+        )
+        return None
+
+    gdf = gpd.GeoDataFrame(geoms, crs=crs)
+
+    return gdf
 
 
 def eliminate_small_holes(geom, threshold_area: float):
@@ -65,10 +129,11 @@ def eliminate_small_holes(geom, threshold_area: float):
     return geom
 
 
-def _load(path, layer: str | None = None) -> gpd.GeoDataFrame:
+def _load(path, layer: str | None = None, **kwargs: Any) -> gpd.GeoDataFrame:
     """Read a layer and reproject to project CRS."""
-    kw = {"layer": layer} if layer else {}
-    return gpd.read_file(path, **kw, engine="pyogrio").to_crs(config.output_crs)
+    if layer:
+        kwargs["layer"] = layer
+    return gpd.read_file(path, **kwargs, engine="pyogrio").to_crs(config.output_crs)
 
 
 def _clean(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -529,24 +594,22 @@ def segment_managed_floodplain_by_anae_rivers(
 
 
 def update_managed_floodplain(
-    year: str,
-    inundation_gdb: Path,
-    annual_gdb: Path,
+    year: str, inundation_gdb: Path, annual_cew_raster: Path, valleys_path: Path
 ) -> gpd.GeoDataFrame | None:
     """Add the current year's inundation and buffered rivers to managed floodplain."""
     logger.info("Adding any new watered areas to the Managed Floodplain...")
     logger.info(" - Loading valley boundaries...")
-    valleys = _load(config.valleys_path)
+    valleys = _load(valleys_path)
 
     logger.info(" - Loading original Managed Floodplain...")
     original_fp = _load(config.managed_fp_base)
 
     logger.info(" - Loading and buffering watered rivers...")
-    rivers = _load(inundation_gdb, f"WaterCoursesWatered_Geofabricv3_{year}")
+    rivers = _load(inundation_gdb, f"WaterCoursesWatered_Geofabricv3_{year}", columns=[])
     rivers["geometry"] = rivers.geometry.buffer(150, cap_style=2, join_style=3)
 
-    logger.info(" - Loading inundation polygons...")
-    inundation = _load(annual_gdb, f"CewInundation{year}")
+    logger.info(" - Converting inundation raster to Cew polygons - values %s...", CEW_VALS)
+    inundation = extract_cew(annual_cew_raster, year)
 
     logger.info(" - Combining rivers and inundation...")
     combined = gpd.GeoDataFrame(
@@ -617,17 +680,16 @@ def main():
     setup_logging(config.log_dir, "AddToManagedFloodplain")
 
     year = config.water_year
-    annual_gdb = config.root_workspace / f"FlowMER{year}BasinEvaluation.gdb"
 
     # validate inputs exist
     if not config.inundation_gdb.exists():
         logger.error("Inundation GDB not found: %s", config.inundation_gdb)
         return
-    if not annual_gdb.exists():
-        logger.error("Annual GDB not found: %s", annual_gdb)
-        return
     if not config.flowmer_anae_rivers_path.exists():
         logger.error("ANAE rivers path not found: %s", config.flowmer_anae_rivers_path)
+        return
+    if not config.annual_cew_raster.exists():
+        logger.error("Annual Cew inundation raster not found: %s", config.annual_cew_raster)
         return
 
     logger.info("Processing water year %s", year)
@@ -642,7 +704,9 @@ def main():
         updated_fp = _load(output_path)
     else:
         logger.info("Updating Managed Floodplain...")
-        updated_fp = update_managed_floodplain(year, config.inundation_gdb, annual_gdb)
+        updated_fp = update_managed_floodplain(
+            year, config.inundation_gdb, config.annual_cew_raster, config.valleys_path
+        )
         if updated_fp is None:
             return
         save_output(output_path, updated_fp)

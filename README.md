@@ -28,17 +28,18 @@ Paths are configured in [`config.py`](config.py) and should be changed for the l
 | `valleys_path` | Valley polygons containing `ValleyName` ([Link to source](https://data.flow-mer.org.au/dataset/cewh-mdb-valleys)) |
 | `managed_fp_base` | Existing Managed Floodplain polygons containing `ValleyName` ([Link to source](https://data.flow-mer.org.au/dataset/flow-mer-mdb-managed-floodplain))|
 | `inundation_gdb` | File geodatabase containing `WaterCoursesWatered_Geofabricv3_<year>`  ([Link to source](https://data.flow-mer.org.au/dataset/annual-inundation-extent-of-commonwealth-environmental-water)) |
-| Annual Flow-MER geodatabase | `<root_workspace>/FlowMER<year>BasinEvaluation.gdb`, containing `CewInundation<year>` (polygon derived from inundation raster) |
+| `annual_inundation_raster` | Raster (tif) containing the annual inundation  `Inundation<year>.tif` ([Link to source](https://data.flow-mer.org.au/dataset/annual-inundation-extent-of-commonwealth-environmental-water)) |
 | `flowmer_anae_rivers_path` | ANAE river lines containing `SegmentNo` ([Link to source](https://data.flow-mer.org.au/dataset/anae-waterways))|
 
 All spatial layers must have a valid CRS. The configured output CRS is `EPSG:3577`, whose units are metres and therefore support the 150 m buffer, 50 m endpoint test, and hectare calculations.
+The `annual_inundation_raster` is read from a .tiff file and not from `inundation_gdb` because open source tools may not reliably read grid data from Esri GDB
 
 ### TODO
 Change workflow to remove legacy Annual Flow-MER geodatabase `<root_workspace>/FlowMER<year>BasinEvaluation.gdb`
 
 ### Outputs
 
-Outputs are written beneath `<root_workspace>/year_<water_year>` in both Shapefile and GeoPackage form where applicable as both outputs are provided to the [Flow-MER Data Portal](https://data.flow-mer.org.au/dataset/flow-mer-mdb-managed-floodplain):
+Outputs are written to an annual folder `<root_workspace>/year_<water_year>` in both Shapefile and GeoPackage form where applicable as both formats are used for sharing data products on the [Flow-MER Data Portal](https://data.flow-mer.org.au/dataset/flow-mer-mdb-managed-floodplain):
 
 - `Managed_Floodplain.shp` and `.gpkg`: original features plus new Flow-MER areas, with `Area_Ha`.
 - `Managed_Floodplain_simplified.shp` and `.gpkg`: dissolved valley-level floodplain with small holes removed.

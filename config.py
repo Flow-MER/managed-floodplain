@@ -10,28 +10,24 @@ class Config:
 
     root_workspace: Path = Path(r"g:\FlowMER")
 
+    inundation_gdb: Path = Path(r"G:\FlowMER\Cew_Inundation_2014-2025.gdb")
+
+    annual_cew_raster: Path = Path(rf"G:\FlowMER\AnnualInundationTIFs\inundation{water_year}.tif")
     flowmer_anae_rivers_path: Path = (
         root_workspace
         / r"ANAEv3_Rivers_CEWfrequency_added\Waterways_ANAE_Geofabric3\Waterways_ANAE_Geofabric3.shp"
     )
-
-    inundation_gdb: Path = Path(r"G:\FlowMER\Cew_Inundation_2014-2025.gdb")
-
     # Managed Floodplain paths
-    valleys_path: Path = Path(r"G:\FlowMER\CEWO_MDB_Valleys_FM2.shp")
-    managed_fp_base: Path = Path(r"G:\FlowMER\Managed_Floodplain_FlowMER_2026.shp")
-    basin_valleys: Path = Path(r"G:\FlowMER\CEWO_MDB_Valleys_FM2.shp")
+    valleys_path: Path = Path(r"G:\FlowMER\CEWO_MDB_Valleys_FM2.gpkg")
+    managed_fp_base: Path = Path(r"G:\FlowMER\Managed_Floodplain_FlowMER.gpkg")
 
     output_crs: str = "EPSG:3577"  # GDA_1994_Australia_Albers
     log_dir: Path = Path("log")
-    scratch_workspace: Path = Path(".tmp")
 
     def __post_init__(self):
         self.root_workspace.mkdir(parents=True, exist_ok=True)
-        self.scratch_workspace.mkdir(parents=True, exist_ok=True)
         self.output_folder = self.root_workspace / f"year_{self.water_year}"
         self.output_folder.mkdir(parents=True, exist_ok=True)
-        self.output_gdb = self.root_workspace / f"FlowMER{self.water_year}BasinEvaluation.gdb"
 
 
 # Instantiate config

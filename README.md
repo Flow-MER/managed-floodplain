@@ -34,9 +34,6 @@ Paths are configured in [`config.py`](config.py) and should be changed for the l
 All spatial layers must have a valid CRS. The configured output CRS is `EPSG:3577`, whose units are metres and therefore support the 150 m buffer, 50 m endpoint test, and hectare calculations.
 The `annual_inundation_raster` is read from a .tiff file and not from `inundation_gdb` because open source tools may not reliably read grid data from Esri GDB
 
-### TODO
-Change workflow to remove legacy Annual Flow-MER geodatabase `<root_workspace>/FlowMER<year>BasinEvaluation.gdb`
-
 ### Outputs
 
 Outputs are written to an annual folder `<root_workspace>/year_<water_year>` in both Shapefile and GeoPackage form where applicable as both formats are used for sharing data products on the [Flow-MER Data Portal](https://data.flow-mer.org.au/dataset/flow-mer-mdb-managed-floodplain):

@@ -1,0 +1,71 @@
+[project]
+name = "managed-floodplain"
+version = "0.1.0"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+	"numpy>=1.21.0",
+	"pandas>=1.5.0",
+    "geopandas",
+	"shapely>=2.0.0",
+	"tqdm>=4.64.0"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=7.1.0",
+    "ruff"
+]
+
+[project.urls]
+"Author Homepage" = "https://brooks.eco"
+
+
+[tool.pytest.ini_options]
+pythonpath = "."
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [".tmp"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # import sorting
+    "W",   # warnings
+    "C4",  # flake8-comprehensions
+    "B",   # flake8-bugbear
+]
+
+exclude = [
+    ".git",
+    ".venv",
+    "__pycache__",
+    "dev",
+    "dist",
+    "*.gdb",
+    "*.sde",
+    "*.lock",
+	".tmp",
+]
+
+ignore = [
+    ### Intentionally disabled
+    "E402",  # module level import not at top of file
+    "E501",  # line too long
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.ruff.lint.isort]
+order-by-type = true
+relative-imports-order = "closest-to-furthest"
+extra-standard-library = ["typing"]
+section-order = ["future", "standard-library", "third-party", "first-party", "local-folder"]
+known-first-party = []

@@ -1,0 +1,21 @@
+# This CITATION.cff file was generated with cffinit.
+# Visit https://bit.ly/cffinit to generate yours today!
+
+cff-version: 1.2.0
+title: Code Repository
+message: 'If you use this software, please cite it as below.'
+type: software
+authors:
+  - family-names: Brooks
+    given-names: Shane
+    orcid: 'https://orcid.org/0000-0002-5636-1783'
+    affiliation: Brooks.eco
+identifiers:
+  - type: url
+    value: 'https://github.com/brooks-eco/'
+    description: Github repo
+repository-code: 'https://github.com/brooks-eco/managed-floopdlain'
+abstract: a github repository
+license: CC-BY-4.0
+version: 1
+date-released: '2026-08-25'

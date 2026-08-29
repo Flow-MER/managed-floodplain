@@ -12,6 +12,7 @@ Workflow:
 
 Optimised for MDB-scale (~1 M km², 25 valley sub-catchments).
 """
+
 import logging
 import tempfile
 from functools import partial
@@ -22,9 +23,16 @@ from typing import Any
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyogrio
 import rasterio
 from rasterio.features import shapes
-from shapely import get_coordinates, get_num_coordinates, get_point, union_all, voronoi_polygons
+from shapely import (
+    get_coordinates,
+    get_num_coordinates,
+    get_point,
+    set_precision,
+    voronoi_polygons,
+)
 from shapely import make_valid as make_valid_vectorized
 from shapely.geometry import MultiPoint, MultiPolygon, Polygon, box, shape
 from shapely.validation import make_valid as make_valid_geom
@@ -36,14 +44,32 @@ from tools.logging_setup import setup_logging
 logger = logging.getLogger(__name__)
 
 _VALLEY_COL = "ValleyName"
+_SOURCE_COL = "Source"
 _MAX_WORKERS = max(1, cpu_count() - 1)  # Leave one core free for system responsiveness
+_GRID_PRECISION = 0.001  # metres to align with ArcGIS
 # CEW inundation value classification
 CEW_VALS = {2, 3, 4, 6}
+_MIN_NEW_POLYGON_AREA_M2 = 900
 
 
 # ---------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------
+
+
+def _warn_if_no_spatial_index(path: Path) -> None:
+    """Warn when GDAL cannot use fast spatial filtering for a vector layer."""
+    try:
+        capabilities = pyogrio.read_info(path)["capabilities"]
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not verify the spatial index for %s: %s", path, exc)
+        return
+
+    if not capabilities.get("fast_spatial_filter", False):
+        logger.warning(
+            "%s does not have a usable spatial index; spatial operations may be slow (several hours)",
+            path,
+        )
 
 
 def extract_cew(
@@ -91,9 +117,10 @@ def extract_cew(
 
     # Convert in-memory array directly to polygons (ignoring background 0s)
     # warning can be ignored WARNING - CPLE_AppDefined in DeprecationWarning: 'Memory' driver is deprecated since GDAL 3.11. Use 'MEM' onwards.
+
     geoms = [
-        {"geometry": shape(geom), "value": val}
-        for geom, val in shapes(binary_data, mask=(binary_data == 1), transform=transform)
+        shape(geom)
+        for geom, _value in shapes(binary_data, mask=(binary_data == 1), transform=transform)
     ]
     if not geoms:
         logging.warning(
@@ -101,7 +128,7 @@ def extract_cew(
         )
         return None
 
-    gdf = gpd.GeoDataFrame(geoms, crs=crs)
+    gdf = gpd.GeoDataFrame(geometry=geoms, crs=crs)
 
     return gdf
 
@@ -138,8 +165,22 @@ def _load(path, layer: str | None = None, **kwargs: Any) -> gpd.GeoDataFrame:
 
 def _clean(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """Apply make_valid and drop empty geometries."""
+    logger.debug("Making geometries valid and dropping empty ones...")
     gdf = gdf.copy()
-    gdf["geometry"] = gdf.geometry.apply(make_valid_geom)
+    gdf.geometry = make_valid_vectorized(
+        gdf.geometry.array, method="structure", keep_collapsed=False
+    )
+    return gdf[~gdf.geometry.is_empty].reset_index(drop=True)
+
+
+def _reduce_precision(gdf: gpd.GeoDataFrame, precision: float = 0.001) -> gpd.GeoDataFrame:
+    """Reduce precision of geometry to be compatible with ArcGIS Geopackage."""
+    gdf = _clean(gdf)
+    gdf.geometry = set_precision(
+        gdf.geometry.array,
+        grid_size=precision,
+        mode="valid_output",
+    )
     return gdf[~gdf.geometry.is_empty].reset_index(drop=True)
 
 
@@ -149,10 +190,22 @@ def _assemble_updated_floodplain(
     crs: str,
 ) -> gpd.GeoDataFrame:
     """Append new geometry while retaining every original feature unchanged."""
-    return gpd.GeoDataFrame(
+    assembled = gpd.GeoDataFrame(
         pd.concat([original, *new_by_valley], ignore_index=True),
         crs=crs,
     )
+    # dissolve any new Flow-MER areas that are adjacent to pre-existing
+    flow_mer_mask = assembled[_SOURCE_COL].eq("Flow-MER")
+    unchanged = assembled.loc[~flow_mer_mask]
+    flow_mer = assembled.loc[flow_mer_mask].dissolve(
+        by=[_VALLEY_COL, _SOURCE_COL],
+        as_index=False,
+    )
+    updated_fp = gpd.GeoDataFrame(
+        pd.concat([unchanged, flow_mer], ignore_index=True),
+        crs=crs,
+    )
+    return updated_fp
 
 
 def eliminate_small_slivers(
@@ -250,7 +303,7 @@ def eliminate_small_slivers(
 
 def _valley_worker(
     vname: str,
-    source_path: str,
+    annual_cew_path: str,
     managed_fp_path: str,
     crs: str,
 ) -> gpd.GeoDataFrame | None:
@@ -273,54 +326,55 @@ def _valley_worker(
     where = f"{_VALLEY_COL} = '{escaped_vname}'"
 
     # Read only this valley's new combined features
-    source = gpd.read_file(source_path, where=where, engine="pyogrio").to_crs(crs)
-    if source.empty:
+    annual_cew = gpd.read_file(annual_cew_path, where=where, engine="pyogrio").to_crs(crs)
+    if annual_cew.empty:
         return None
-
     # Read only this valley's original managed floodplain records.
-    fp = gpd.read_file(managed_fp_path, where=where, engine="pyogrio").to_crs(crs)
+    orig_valley_fp = gpd.read_file(
+        managed_fp_path, columns=[], where=where, engine="pyogrio"
+    ).to_crs(crs)
 
     # --- Vectorised erase step (Shapely 2 fast union) ---
-    if not fp.empty:
-        fp_geom = union_all(fp.geometry.values)
+    if not orig_valley_fp.empty:
+        # fp_geom = union_all(orig_valley_fp.geometry.values)
+        # annual_cew["geometry"] = annual_cew.geometry.difference(fp_geom)
+
+        annual_cew = gpd.overlay(
+            annual_cew,
+            orig_valley_fp,
+            how="difference",
+            keep_geom_type=True,
+        )
 
         # single vectorised operation (C-accelerated in Shapely 2)
-        source["geometry"] = source.geometry.difference(fp_geom)
+        # annual_cew["geometry"] = make_valid_vectorized(annual_cew.geometry.values)
 
         # drop empty results in one go
-        source = source.loc[~source.geometry.is_empty]
+        # delete small slivers
+        annual_cew = annual_cew.loc[~annual_cew.geometry.is_empty]
+        annual_cew = annual_cew.loc[annual_cew.geometry.area > _MIN_NEW_POLYGON_AREA_M2].copy()
 
-    # --- Clean geometries (vectorised, no apply loop) ---
-    if not source.empty:
-        # Shapely 2 supports vectorised make_valid efficiently
-        source["geometry"] = make_valid_vectorized(source.geometry.values)
-
-        source = source.loc[~source.geometry.is_empty].copy()
-        source["Source"] = "Flow-MER"
-
-    if source.empty:
+    if annual_cew.empty:
         return None
-
-    return source
+    else:
+        annual_cew[_SOURCE_COL] = "Flow-MER"
+    return annual_cew
 
 
 # ---------------------------------------------------------------------
 # Parallel driver
 # ---------------------------------------------------------------------
-
-
 def _process_by_valley(
-    valley_names: list[str],
-    source_path: Path,
+    valley_names: list[str], annual_cew_path: Path, output_crs: str
 ) -> list[gpd.GeoDataFrame]:
     """
     Dispatch valley workers and return their genuinely new per-valley features.
     """
     worker = partial(
         _valley_worker,
-        source_path=str(source_path),
+        annual_cew_path=str(annual_cew_path),
         managed_fp_path=str(config.managed_fp_base),
-        crs=config.output_crs,
+        crs=output_crs,
     )
     workers = min(_MAX_WORKERS, len(valley_names))
 
@@ -333,6 +387,22 @@ def _process_by_valley(
             for result in tqdm(worker_results, total=len(valley_names), ncols=100)
             if result is not None and not result.empty
         ]
+
+
+def save_output(output_path: Path, data: gpd.GeoDataFrame) -> None:
+    """Write a GeoDataFrame as both an ESRI Shapefile and a GeoPackage.
+
+    ``output_path`` supplies the filename stem. The function replaces its suffix
+    with ``.shp`` and ``.gpkg``; it does not create a new layer in an existing
+    GeoPackage.
+    """
+    logger.info("Reducing geometry precision to %sm for ArcGIS compatibility...", _GRID_PRECISION)
+    data = _reduce_precision(data, precision=_GRID_PRECISION)
+
+    logger.info("Saving to %s", output_path.with_suffix(".shp"))
+    data.to_file(output_path.with_suffix(".shp"), driver="ESRI Shapefile")
+    logger.info("Saving to %s...", output_path.with_suffix(".gpkg"))
+    data.to_file(output_path.with_suffix(".gpkg"), driver="GPKG")
 
 
 def simplify_managed_floodplain(updated_fp: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -349,7 +419,7 @@ def simplify_managed_floodplain(updated_fp: gpd.GeoDataFrame) -> gpd.GeoDataFram
 
     # dissolve to remove source boundaries
     logger.info(" - dissolve by Valley (may take 60 mins)...")
-    dissolved_fp = updated_fp.dissolve(by="ValleyName", as_index=False)
+    dissolved_fp = updated_fp[["ValleyName", "geometry"]].dissolve(by="ValleyName", as_index=False)
 
     # eliminate tiny holes contained in polygons that are smaller than 1 ha (10,000 m²)
     size_threshold = 10000  # 1 hectare in square metres
@@ -357,6 +427,7 @@ def simplify_managed_floodplain(updated_fp: gpd.GeoDataFrame) -> gpd.GeoDataFram
     dissolved_fp["geometry"] = dissolved_fp.geometry.apply(
         lambda geom: eliminate_small_holes(geom, threshold_area=size_threshold)
     )
+    dissolved_fp["AreaHa"] = dissolved_fp.to_crs("EPSG:3577").geometry.area / 10000
     return _clean(dissolved_fp)
 
 
@@ -522,7 +593,7 @@ def _build_thiessen(interior_points: gpd.GeoDataFrame, extend_to) -> gpd.GeoData
 
 
 def segment_managed_floodplain_by_anae_rivers(
-    simplified_fp: gpd.GeoDataFrame, flowmer_anae_rivers_path: Path
+    simplified_fp: gpd.GeoDataFrame, flowmer_anae_rivers_path: Path, output_crs: str
 ) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
     """Divide Managed Floodplain into Geofabric segments using Thiessen/Voronoi polygons.
 
@@ -533,8 +604,8 @@ def segment_managed_floodplain_by_anae_rivers(
     if simplified_fp.crs is None:
         raise ValueError("Managed floodplain has no CRS")
 
-    simplified_fp = simplified_fp.to_crs(config.output_crs)
-    geofabric_crs = gpd.read_file(flowmer_anae_rivers_path, rows=0, engine="pyogrio").crs
+    simplified_fp = simplified_fp.to_crs(output_crs)
+    geofabric_crs = pyogrio.read_info(flowmer_anae_rivers_path)["crs"]
     if geofabric_crs is None:
         raise ValueError("ANAE river layer has no CRS")
 
@@ -579,10 +650,10 @@ def segment_managed_floodplain_by_anae_rivers(
     thiessen_dissolved = _build_thiessen(interior_points, box(*simplified_fp.total_bounds))
 
     logger.info(" - Intersecting Managed Floodplain with Thiessen segments...")
-    managed_fp_geofabric = _clean(
-        gpd.overlay(simplified_fp, thiessen_dissolved, how="intersection", keep_geom_type=True)
+    managed_fp_geofabric = gpd.overlay(
+        simplified_fp, thiessen_dissolved, how="intersection", keep_geom_type=True
     )
-    managed_fp_geofabric = eliminate_small_slivers(managed_fp_geofabric)
+    managed_fp_geofabric = _clean(eliminate_small_slivers(managed_fp_geofabric))
     managed_fp_geofabric["AreaHa"] = managed_fp_geofabric.to_crs("EPSG:3577").geometry.area / 10000
 
     return managed_fp_geofabric, thiessen_dissolved
@@ -594,7 +665,12 @@ def segment_managed_floodplain_by_anae_rivers(
 
 
 def update_managed_floodplain(
-    year: str, inundation_gdb: Path, annual_cew_raster: Path, valleys_path: Path
+    year: str,
+    orig_managed_fp: Path,
+    inundation_gdb: Path,
+    annual_cew_raster: Path,
+    valleys_path: Path,
+    output_crs: str = "EPSG:3577",
 ) -> gpd.GeoDataFrame | None:
     """Add the current year's inundation and buffered rivers to managed floodplain."""
     logger.info("Adding any new watered areas to the Managed Floodplain...")
@@ -602,7 +678,7 @@ def update_managed_floodplain(
     valleys = _load(valleys_path)
 
     logger.info(" - Loading original Managed Floodplain...")
-    original_fp = _load(config.managed_fp_base)
+    original_fp = _load(orig_managed_fp)
 
     logger.info(" - Loading and buffering watered rivers...")
     rivers = _load(inundation_gdb, f"WaterCoursesWatered_Geofabricv3_{year}", columns=[])
@@ -612,19 +688,19 @@ def update_managed_floodplain(
     inundation = extract_cew(annual_cew_raster, year)
 
     logger.info(" - Combining rivers and inundation...")
-    combined = gpd.GeoDataFrame(
+    annual_cew = gpd.GeoDataFrame(
         pd.concat([rivers, inundation], ignore_index=True),
         crs=config.output_crs,
     )
 
     logger.info(" - Intersecting combined features with valley boundaries...")
-    combined = gpd.overlay(
-        combined,
+    annual_cew = gpd.overlay(
+        annual_cew,
         valleys[[_VALLEY_COL, "geometry"]],
         how="intersection",
         keep_geom_type=True,
     )
-    valley_names = combined[_VALLEY_COL].dropna().astype(str).unique().tolist()
+    valley_names = annual_cew[_VALLEY_COL].dropna().astype(str).unique().tolist()
     original_names = set(original_fp[_VALLEY_COL].dropna().astype(str))
     boundary_names = set(valleys[_VALLEY_COL].dropna().astype(str))
     if original_names != boundary_names:
@@ -639,40 +715,26 @@ def update_managed_floodplain(
         len(valley_names),
     )
 
-    if combined.empty:
-        logger.warning("No new source features; returning the original Managed Floodplain")
-        updated_fp = _assemble_updated_floodplain(original_fp, [], config.output_crs)
-        updated_fp["Area_Ha"] = updated_fp.geometry.area / 10_000
-        return updated_fp
+    if annual_cew.empty:
+        logger.warning("No new areas from annual cew; returning the original Managed Floodplain")
+        return original_fp
 
     with tempfile.TemporaryDirectory() as tmp:
-        source_path = Path(tmp) / "source.gpkg"
+        cew_path = Path(tmp) / "annual_cew.gpkg"
         logger.info(" - Writing combined source to temp file...")
-        combined.to_file(source_path, driver="GPKG")
+        annual_cew.to_file(cew_path, driver="GPKG")
 
-        logger.info(" - Processing by valley...")
-        results = _process_by_valley(valley_names, source_path)
+        results = _process_by_valley(valley_names, cew_path, output_crs)
 
     if not results:
-        logger.info("All new source geometry was already inside the original floodplain")
+        logger.info("All new annual CEW geometry was already inside the original floodplain")
+        return original_fp
 
-    logger.info(" - Appending %d sets of new valley features to the original...", len(results))
-    updated_fp = _assemble_updated_floodplain(original_fp, results, config.output_crs)
-    updated_fp["Area_Ha"] = updated_fp.geometry.area / 10_000
+    logger.info(" - Assembling %d valleys...", len(results))
+    updated_fp = _assemble_updated_floodplain(original_fp, results, output_crs)
+    updated_fp = _clean(updated_fp)
+    updated_fp["AreaHa"] = updated_fp.geometry.area / 10_000
     return updated_fp
-
-
-def save_output(output_path: Path, data: gpd.GeoDataFrame) -> None:
-    """Write a GeoDataFrame as both an ESRI Shapefile and a GeoPackage.
-
-    ``output_path`` supplies the filename stem. The function replaces its suffix
-    with ``.shp`` and ``.gpkg``; it does not create a new layer in an existing
-    GeoPackage.
-    """
-    logger.info("Saving to %s", output_path.with_suffix(".shp"))
-    data.to_file(output_path.with_suffix(".shp"), driver="ESRI Shapefile")
-    logger.info("Saving to %s...", output_path.with_suffix(".gpkg"))
-    data.to_file(output_path.with_suffix(".gpkg"), driver="GPKG")
 
 
 def main():
@@ -691,6 +753,13 @@ def main():
     if not config.annual_cew_raster.exists():
         logger.error("Annual Cew inundation raster not found: %s", config.annual_cew_raster)
         return
+    if not config.valleys_path.exists():
+        logger.error("Valley boundaries not found: %s", config.valleys_path)
+        return
+    if not config.managed_fp_base.exists():
+        logger.error("Base Managed Floodplain not found: %s", config.managed_fp_base)
+        return
+    _warn_if_no_spatial_index(config.managed_fp_base)
 
     logger.info("Processing water year %s", year)
 
@@ -702,10 +771,16 @@ def main():
     if output_path.exists():
         logger.warning("Output exists. Loading cached result  %s...", output_path)
         updated_fp = _load(output_path)
+        # debug save_output(output_path, updated_fp)
     else:
         logger.info("Updating Managed Floodplain...")
         updated_fp = update_managed_floodplain(
-            year, config.inundation_gdb, config.annual_cew_raster, config.valleys_path
+            year,
+            config.managed_fp_base,
+            config.inundation_gdb,
+            config.annual_cew_raster,
+            config.valleys_path,
+            config.output_crs,
         )
         if updated_fp is None:
             return
@@ -719,6 +794,7 @@ def main():
     if output_path.exists():
         logger.warning("Output exists. Loading cached result %s...", output_path)
         simplified_fp = _load(output_path)
+        # debug save_output(output_path, simplified_fp)
     else:
         logger.info("Simplifying Managed Floodplain...")
         simplified_fp = simplify_managed_floodplain(updated_fp)
@@ -736,10 +812,12 @@ def main():
     thiessen_path = config.output_folder / "MF_thiessen.shp"
     if output_path.exists() and thiessen_path.exists():
         logger.warning("Output exists. Delete %s to recompute.  Skipping...", output_path)
+        # debug managed_fp_geofabric = _load(output_path)
+        # debug save_output(output_path, managed_fp_geofabric)
     else:
         logger.info("Segmenting Managed Floodplain by Geofabric...")
         managed_fp_geofabric, thiessen = segment_managed_floodplain_by_anae_rivers(
-            simplified_fp, config.flowmer_anae_rivers_path
+            simplified_fp, config.flowmer_anae_rivers_path, config.output_crs
         )
         if managed_fp_geofabric is None or managed_fp_geofabric.empty:
             logger.warning(

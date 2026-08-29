@@ -95,4 +95,4 @@ This is a project-specific geospatial processing workflow, not a packaged produc
 - [shane@brooks.eco](mailto:shane@brooks.eco)
 - [brooks.eco](https://brooks.eco)
 
-![Brooks.eco logo](logoBrooks.png "Brooks Ecology & Technology")
+![Brooks.eco logo](resources/logoBrooks.png "Brooks Ecology & Technology")

@@ -19,7 +19,7 @@ class Config:
     )
     # Managed Floodplain paths
     valleys_path: Path = Path(r"G:\FlowMER\CEWO_MDB_Valleys_FM2.gpkg")
-    managed_fp_base: Path = Path(r"G:\FlowMER\Managed_Floodplain_FlowMER.gpkg")
+    managed_fp_base: Path = Path(r"G:\FlowMER\Managed_Floodplain_FlowMER_2026.shp")
 
     output_crs: str = "EPSG:3577"  # GDA_1994_Australia_Albers
     log_dir: Path = Path("log")

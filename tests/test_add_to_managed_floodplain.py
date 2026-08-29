@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 from pathlib import Path
 
 import geopandas as gpd
-from shapely.geometry import LineString, Point, box
+import numpy as np
+from affine import Affine
+from shapely import get_coordinates, is_valid
+from shapely.geometry import LineString, Point, Polygon, box
 
 
 def _load_script_module():
@@ -15,6 +19,98 @@ def _load_script_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_warn_if_no_spatial_index_uses_fast_spatial_filter_capability(monkeypatch, caplog):
+    module = _load_script_module()
+    inspected_paths = []
+
+    def read_info(path):
+        inspected_paths.append(path)
+        return {"capabilities": {"fast_spatial_filter": False}}
+
+    monkeypatch.setattr(module.pyogrio, "read_info", read_info)
+
+    with caplog.at_level(logging.WARNING):
+        module._warn_if_no_spatial_index(Path("managed-floodplain.shp"))
+
+    assert inspected_paths == [Path("managed-floodplain.shp")]
+    assert "does not have a usable spatial index" in caplog.text
+
+
+def test_warn_if_no_spatial_index_is_silent_when_fast_filtering_is_available(monkeypatch, caplog):
+    module = _load_script_module()
+    monkeypatch.setattr(
+        module.pyogrio,
+        "read_info",
+        lambda path: {"capabilities": {"fast_spatial_filter": True}},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        module._warn_if_no_spatial_index(Path("managed-floodplain.gpkg"))
+
+    assert caplog.text == ""
+
+
+def test_warn_if_no_spatial_index_warns_when_gdal_cannot_inspect_layer(monkeypatch, caplog):
+    module = _load_script_module()
+    monkeypatch.setattr(
+        module.pyogrio,
+        "read_info",
+        lambda path: (_ for _ in ()).throw(module.pyogrio.errors.DataSourceError("unreadable")),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        module._warn_if_no_spatial_index(Path("managed-floodplain.shp"))
+
+    assert "Could not verify the spatial index" in caplog.text
+
+
+def test_extract_cew_returns_geometry_without_raster_value(monkeypatch):
+    module = _load_script_module()
+
+    class FakeRaster:
+        transform = Affine.identity()
+        crs = "EPSG:3577"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, band):
+            assert band == 1
+            return np.array([[2, 0], [0, 3]], dtype=np.uint8)
+
+    monkeypatch.setattr(module.rasterio, "open", lambda _path: FakeRaster())
+
+    result = module.extract_cew(Path(__file__), water_year="2425")
+
+    assert result.columns.to_list() == ["geometry"]
+    assert len(result) == 2
+    assert result.crs == "EPSG:3577"
+
+
+def test_reduce_precision_handles_multiple_geometries_and_repairs_invalid_input():
+    module = _load_script_module()
+    source = gpd.GeoDataFrame(
+        {"name": ["self-crossing", "valid"]},
+        geometry=[
+            Polygon([(0, 0), (2.0004, 2), (0, 2), (2, 0), (0, 0)]),
+            box(10.0004, 0, 11.0004, 1),
+        ],
+        crs="EPSG:3577",
+    )
+
+    result = module._reduce_precision(source, precision=0.001)
+
+    assert len(result) == 2
+    assert result["name"].to_list() == source["name"].to_list()
+    assert result.crs == source.crs
+    assert is_valid(result.geometry.array).all()
+    coordinates = get_coordinates(result.geometry.array)
+    assert np.allclose(coordinates, np.round(coordinates, decimals=3))
 
 
 def test_geofabric_interior_points_unions_endpoint_buffers():
@@ -178,46 +274,10 @@ def test_eliminate_small_slivers_keeps_isolated_sliver():
     assert result.geometry.iloc[0].equals(isolated.geometry.iloc[0])
 
 
-def test_assemble_updated_floodplain_retains_original_before_appending_new_area():
-    module = _load_script_module()
-    original = gpd.GeoDataFrame(
-        {"ValleyName": ["Lower Murray"], "Source": ["original"]},
-        geometry=[box(0, 0, 100, 100)],
-        crs="EPSG:3577",
-    )
-    new = gpd.GeoDataFrame(
-        {"ValleyName": ["Lower Murray"], "Source": ["Flow-MER"]},
-        geometry=[box(100, 0, 150, 100)],
-        crs="EPSG:3577",
-    )
-
-    result = module._assemble_updated_floodplain(original, [new], "EPSG:3577")
-
-    assert len(result) == 2
-    assert result.geometry.iloc[0].equals(original.geometry.iloc[0])
-    assert result.geometry.area.sum() == 15_000
-    assert result["ValleyName"].to_list() == ["Lower Murray", "Lower Murray"]
-
-
-def test_assemble_updated_floodplain_retains_original_when_no_new_area_survives():
-    module = _load_script_module()
-    original = gpd.GeoDataFrame(
-        {"ValleyName": ["Avoca"], "Source": ["original"]},
-        geometry=[box(0, 0, 100, 100)],
-        crs="EPSG:3577",
-    )
-
-    result = module._assemble_updated_floodplain(original, [], "EPSG:3577")
-
-    assert len(result) == 1
-    assert result.geometry.iloc[0].equals(original.geometry.iloc[0])
-    assert result.geometry.area.sum() == 10_000
-
-
 def test_valley_worker_filters_original_by_standard_valley_name(monkeypatch):
     module = _load_script_module()
     existing = gpd.GeoDataFrame(
-        {"ValleyName": ["Lower Murray"]},
+        {"ValleyName": ["Lower Murray"], "Source": ["original"]},
         geometry=[box(0, 0, 100, 100)],
         crs="EPSG:3577",
     )
@@ -240,6 +300,105 @@ def test_valley_worker_filters_original_by_standard_valley_name(monkeypatch):
     assert result is not None
     assert result.geometry.area.sum() == 5_000
     assert set(result["ValleyName"]) == {"Lower Murray"}
+    assert set(result["Source"]) == {"Flow-MER"}
+
+
+def test_valley_worker_returns_new_flow_mer_features_without_dissolving(monkeypatch):
+    module = _load_script_module()
+    existing = gpd.GeoDataFrame(
+        {
+            "ValleyName": ["Lower Murray", "Lower Murray"],
+            "Source": ["original", "original"],
+            "feature_id": [1, 2],
+        },
+        geometry=[box(0, 0, 100, 100), box(100, 0, 200, 100)],
+        crs="EPSG:3577",
+    )
+    source = gpd.GeoDataFrame(
+        {"ValleyName": ["Lower Murray", "Lower Murray"]},
+        geometry=[box(200, 0, 250, 100), box(250, 0, 300, 100)],
+        crs="EPSG:3577",
+    )
+
+    monkeypatch.setattr(
+        module.gpd,
+        "read_file",
+        lambda path, **_kwargs: existing.copy() if path == "managed.shp" else source.copy(),
+    )
+
+    result = module._valley_worker("Lower Murray", "source.gpkg", "managed.shp", "EPSG:3577")
+
+    assert result is not None
+    assert len(result) == 2
+    assert set(result["Source"]) == {"Flow-MER"}
+    assert result.geometry.geom_equals(source.geometry).all()
+
+
+def test_assemble_updated_floodplain_dissolves_old_and_new_flow_mer_only():
+    module = _load_script_module()
+    original = gpd.GeoDataFrame(
+        {
+            "ValleyName": ["Lower Murray", "Lower Murray", "Lower Murray"],
+            "Source": ["original", "original", "Flow-MER"],
+            "feature_id": [1, 2, 3],
+        },
+        geometry=[
+            box(0, 0, 100, 100),
+            box(100, 0, 200, 100),
+            box(200, 0, 250, 100),
+        ],
+        crs="EPSG:3577",
+    )
+    new_by_valley = [
+        gpd.GeoDataFrame(
+            {"ValleyName": ["Lower Murray"], "Source": ["Flow-MER"]},
+            geometry=[box(250, 0, 300, 100)],
+            crs="EPSG:3577",
+        ),
+        gpd.GeoDataFrame(
+            {"ValleyName": ["Lower Murray"], "Source": ["Flow-MER"]},
+            geometry=[box(300, 0, 350, 100)],
+            crs="EPSG:3577",
+        ),
+    ]
+
+    result = module._assemble_updated_floodplain(original, new_by_valley, "EPSG:3577")
+
+    unchanged = result.loc[result["Source"] == "original"].reset_index(drop=True)
+    flow_mer = result.loc[result["Source"] == "Flow-MER"]
+    assert unchanged["feature_id"].to_list() == [1, 2]
+    assert unchanged.geometry.geom_equals(original.geometry.iloc[:2]).all()
+    assert len(flow_mer) == 1
+    assert flow_mer.geometry.iloc[0].equals(box(200, 0, 350, 100))
+
+
+def test_assemble_updated_floodplain_keeps_flow_mer_separate_by_valley():
+    module = _load_script_module()
+    original = gpd.GeoDataFrame(
+        {"ValleyName": ["Lower Murray", "Gwydir"], "Source": ["Flow-MER", "original"]},
+        geometry=[box(0, 0, 50, 100), box(0, 200, 100, 300)],
+        crs="EPSG:3577",
+    )
+    new_by_valley = [
+        gpd.GeoDataFrame(
+            {
+                "ValleyName": ["Lower Murray", "Gwydir"],
+                "Source": ["Flow-MER", "Flow-MER"],
+            },
+            geometry=[box(50, 0, 100, 100), box(100, 200, 150, 300)],
+            crs="EPSG:3577",
+        )
+    ]
+
+    result = module._assemble_updated_floodplain(original, new_by_valley, "EPSG:3577")
+
+    flow_mer = result.loc[result["Source"] == "Flow-MER"].set_index("ValleyName")
+    assert set(flow_mer.index) == {"Lower Murray", "Gwydir"}
+    assert flow_mer.loc["Lower Murray", "geometry"].equals(box(0, 0, 100, 100))
+    assert flow_mer.loc["Gwydir", "geometry"].equals(box(100, 200, 150, 300))
+    original_gwydir = result.loc[result["Source"] == "original"]
+    assert len(original_gwydir) == 1
+    assert original_gwydir.geometry.iloc[0].equals(original.geometry.iloc[1])
 
 
 def test_process_by_valley_caps_progress_width(monkeypatch):
@@ -272,7 +431,7 @@ def test_process_by_valley_caps_progress_width(monkeypatch):
     monkeypatch.setattr(module, "Pool", FakePool)
     monkeypatch.setattr(module, "tqdm", fake_tqdm)
 
-    results = module._process_by_valley(["Avoca"], Path("source.gpkg"))
+    results = module._process_by_valley(["Avoca"], Path("source.gpkg"), "EPSG:3577")
 
     assert len(results) == 1
     assert observed["tqdm_kwargs"]["ncols"] == 100
